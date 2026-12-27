@@ -1,0 +1,224 @@
+ 
+file_agent.py - a small, safe file-organizing agent for your laptop.
+
+What it does
+  * Sorts files in watched folders (default: Downloads) into category folders 
+  * Detects exact duplicates and moves them to a _Duplicates folder
+  * Optionally asks Claude to classify files it doesn't recognize (filename only is sent) 
+  * Never deletes anything, and every move is logged so you can undo it
+  * Can run once, or keep watching in the background
+
+Usage
+  python file_agent.py run --dry-run     # preview only, nothing moves
+  python file_agent.py run               # organize once
+  python file_agent.py watch             # keep organizing automatically
+  python file_agent.py undo              # reverse the last batch of moves
+  python file_agent.py config            # show where the config file lives
+
+Requires only Python 3.8+ (no extra packages).
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import time
+import urllib.request
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = HOME / ".file_agent"
+CONFIG_PATH = STATE_DIR / "config.json"
+HISTORY_PATH = STATE_DIR / "history.jsonl"
+
+DEFAULT_CONFIG = {
+    "watch_folders": [str(HOME / "Downloads")],
+    "settle_seconds": 30,           
+    "poll_seconds": 60,             
+    "sort_by_month": False,        
+    "use_ai_for_unknown": False,    
+    "ai_model": "claude-haiku-5-5",
+    "skip_extensions": [".crdownload", ".part", ".tmp", ".download", ".partial"],
+    "categories": {
+        "Images": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".bmp", ".svg", ".tiff"],
+        "Documents": [".pdf", ".doc", ".docx", ".txt", ".rtf", ".odt", ".md", ".epub"],
+        "Spreadsheets": [".xls", ".xlsx", ".csv", ".ods", ".tsv"],
+        "Presentations": [".ppt", ".pptx", ".key", ".odp"],
+        "Videos": [".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv"],
+        "Audio": [".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg"],
+        "Archives": [".zip", ".rar", ".7z", ".tar", ".gz", ".bz2"],
+        "Installers": [".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".apk"],
+        "Code": [".py", ".js", ".ts", ".html", ".css", ".json", ".java", ".c", ".cpp", ".sh", ".ipynb"],
+    },
+}
+
+
+def load_config():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2))
+    cfg = json.loads(CONFIG_PATH.read_text())
+    for k, v in DEFAULT_CONFIG.items():
+        cfg.setdefault(k, v)
+    return cfg
+
+
+def file_hash(path, chunk=1024 * 1024):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(chunk)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def category_for(path, cfg):
+    ext = path.suffix.lower()
+    for cat, exts in cfg["categories"].items():
+        if ext in exts:
+            return cat
+    if cfg["use_ai_for_unknown"]:
+        return ai_category(path.name, list(cfg["categories"]) + ["Other"], cfg) or "Other"
+    return "Other"
+
+
+def ai_category(filename, categories, cfg):
+    
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        return None
+    prompt = (
+        f"Pick the single best folder for a file named '{filename}'. "
+        f"Choose from: {', '.join(categories)}. Reply with only the folder name."
+    )
+    body = json.dumps({
+        "model": cfg["ai_model"],
+        "max_tokens": 20,
+        "messages": [{"role": "user", "content": prompt}],
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=body,
+        headers={
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            text = json.load(r)["content"][0]["text"].strip()
+        return text if text in categories else None
+    except Exception:
+        return None
+
+
+def unique_path(dest):
+    if not dest.exists():
+        return dest
+    i = 1
+    while True:
+        cand = dest.with_name(f"{dest.stem} ({i}){dest.suffix}")
+        if not cand.exists():
+            return cand
+        i += 1
+
+
+def log_move(batch, src, dst):
+    with open(HISTORY_PATH, "a") as f:
+        f.write(json.dumps({"batch": batch, "src": str(src), "dst": str(dst),
+                            "time": datetime.now().isoformat(timespec="seconds")}) + "\n")
+
+
+def organize(cfg, dry_run=False):
+    batch = uuid.uuid4().hex[:8]
+    moved = 0
+    now = time.time()
+    for folder in cfg["watch_folders"]:
+        root = Path(folder).expanduser()
+        if not root.is_dir():
+            print(f"[skip] not a folder: {root}")
+            continue
+        for item in sorted(root.iterdir()):
+            if not item.is_file() or item.name.startswith("."):
+                continue
+            if item.suffix.lower() in cfg["skip_extensions"]:
+                continue
+            if now - item.stat().st_mtime < cfg["settle_seconds"]:
+                continue
+
+            cat = category_for(item, cfg)
+            target_dir = root / cat
+            if cfg["sort_by_month"]:
+                target_dir = target_dir / datetime.fromtimestamp(item.stat().st_mtime).strftime("%Y-%m")
+            dest = target_dir / item.name
+
+            # exact-duplicate check against a same-named file already in place
+            if dest.exists() and file_hash(dest) == file_hash(item):
+                dest = root / "_Duplicates" / item.name
+            dest = unique_path(dest)
+
+            print(f"{'[dry-run] ' if dry_run else ''}{item.name}  ->  {dest.relative_to(root)}")
+            if not dry_run:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(item), str(dest))
+                log_move(batch, item, dest)
+            moved += 1
+    print(f"Done. {moved} file(s) {'would be ' if dry_run else ''}moved.")
+
+
+def undo():
+    if not HISTORY_PATH.exists():
+        print("Nothing to undo.")
+        return
+    lines = [json.loads(l) for l in HISTORY_PATH.read_text().splitlines() if l.strip()]
+    if not lines:
+        print("Nothing to undo.")
+        return
+    last = lines[-1]["batch"]
+    batch_moves = [m for m in lines if m["batch"] == last]
+    for m in reversed(batch_moves):
+        src, dst = Path(m["src"]), Path(m["dst"])
+        if dst.exists():
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(unique_path(src)))
+            print(f"restored {src.name}")
+    remaining = [m for m in lines if m["batch"] != last]
+    HISTORY_PATH.write_text("".join(json.dumps(m) + "\n" for m in remaining))
+    print(f"Undid batch {last} ({len(batch_moves)} file(s)).")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Automatic file organizer")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="organize once")
+    r.add_argument("--dry-run", action="store_true", help="preview without moving")
+    sub.add_parser("watch", help="keep organizing on a timer")
+    sub.add_parser("undo", help="reverse the last batch")
+    sub.add_parser("config", help="show config file path")
+    args = p.parse_args()
+
+    cfg = load_config()
+    if args.cmd == "run":
+        organize(cfg, args.dry_run)
+    elif args.cmd == "watch":
+        print(f"Watching {cfg['watch_folders']} every {cfg['poll_seconds']}s. Ctrl+C to stop.")
+        try:
+            while True:
+                organize(cfg)
+                time.sleep(cfg["poll_seconds"])
+        except KeyboardInterrupt:
+            print("\nStopped.")
+    elif args.cmd == "undo":
+        undo()
+    elif args.cmd == "config":
+        print(CONFIG_PATH)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
